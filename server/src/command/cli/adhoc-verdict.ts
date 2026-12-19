@@ -1,4 +1,11 @@
-import { DEFAULT_ASSERT_TIMEOUT_MS, ReticleTool, asString as asText } from '@reticlehq/core';
+import { readFileSync } from 'node:fs';
+import {
+  DEFAULT_ASSERT_TIMEOUT_MS,
+  ReticleTool,
+  asString as asText,
+  type SeedCookie,
+  type SeedStorage,
+} from '@reticlehq/core';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { decideOpen } from '@/command/cli/launch/cli-launch.js';
 import {
@@ -88,6 +95,11 @@ interface AdhocVerdictOptions {
    * predicate named was usually still in flight (#1533).
    */
   timeoutMs?: number;
+  /**
+   * A Playwright `storageState()` file to seed a NEW leased tab from (#1714). Never grades a tab
+   * that is already connected: that tab belongs to whoever is signed in on it.
+   */
+  storageState?: string;
 }
 
 /**
@@ -96,6 +108,9 @@ interface AdhocVerdictOptions {
  * `{}` means a tab is already there (drive it); `{ leased }` names the lease this call opened, which
  * the caller must hand to `releaseLease`; `{ failed }` is the lease's own refusal, as lines to print —
  * a missing browser, an app that is not up — so nothing is asserted against a page that never opened.
+ *
+ * A seed ALWAYS leases, even when a tab already shows the url: reusing that tab would grade the
+ * session it was signed in as, not the state this check was asked to prove (#1714).
  */
 export async function leaseIfNoTab(
   caller: ToolCaller,
@@ -103,7 +118,11 @@ export async function leaseIfNoTab(
   sessions: () => Promise<readonly { url: string }[]>,
   /** The caller's project `.reticle`, so the lease's runs land where this command looks. */
   root?: string,
+  seedStorage?: SeedStorage,
 ): Promise<{ leased?: string; alreadyAt?: boolean } | { failed: string[] }> {
+  if (seedStorage !== undefined) {
+    return acquireLease(caller, url, false, root, seedStorage);
+  }
   const open = [...(await sessions())];
   if ('open' !== decideOpen(open, url).action) {
     return open.some((s) => sameDocument(s.url, url)) ? { alreadyAt: true } : {};
@@ -147,6 +166,156 @@ function sameDocument(a: string, b: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** The same-site values Playwright writes, and the only ones the seed schema accepts. */
+const SAME_SITE_VALUES = new Set(['Strict', 'Lax', 'None']);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return 'object' === typeof value && null !== value && !Array.isArray(value);
+}
+
+function cookieFrom(raw: unknown, index: number): SeedCookie {
+  if (!isRecord(raw)) {
+    throw new Error(`cookie ${String(index + 1)} is not an object`);
+  }
+  const name = raw['name'];
+  const value = raw['value'];
+  if ('string' !== typeof name || 'string' !== typeof value) {
+    throw new Error(`cookie ${String(index + 1)} needs string name and value`);
+  }
+  const cookie: SeedCookie = { name, value };
+  const domain = raw['domain'];
+  if ('string' === typeof domain && domain.length > 0) {
+    cookie.domain = domain;
+  }
+  const path = raw['path'];
+  if ('string' === typeof path && path.length > 0) {
+    cookie.path = path;
+  }
+  if ('boolean' === typeof raw['httpOnly']) {
+    cookie.httpOnly = raw['httpOnly'];
+  }
+  if ('boolean' === typeof raw['secure']) {
+    cookie.secure = raw['secure'];
+  }
+  const sameSite = raw['sameSite'];
+  if (sameSite !== undefined) {
+    if ('string' !== typeof sameSite || !SAME_SITE_VALUES.has(sameSite)) {
+      throw new Error(
+        `cookie ${String(index + 1)} has an unknown sameSite ${JSON.stringify(sameSite)}`,
+      );
+    }
+    cookie.sameSite = sameSite as 'Strict' | 'Lax' | 'None';
+  }
+  const expires = raw['expires'];
+  // Playwright writes -1 for a session cookie; the seed schema omits the field instead.
+  if ('number' === typeof expires && Number.isFinite(expires) && expires >= 0) {
+    cookie.expires = expires;
+  }
+  return cookie;
+}
+
+function localStorageFor(raw: unknown, index: number): Record<string, string> {
+  if (raw === undefined) {
+    return {};
+  }
+  if (!Array.isArray(raw)) {
+    throw new Error(`origins[${String(index)}].localStorage is not an array`);
+  }
+  const local: Record<string, string> = {};
+  for (const [entryIndex, entry] of raw.entries()) {
+    if (
+      !isRecord(entry) ||
+      'string' !== typeof entry['name'] ||
+      'string' !== typeof entry['value']
+    ) {
+      throw new Error(
+        `origins[${String(index)}].localStorage[${String(entryIndex)}] needs string name and value`,
+      );
+    }
+    local[entry['name']] = entry['value'];
+  }
+  return local;
+}
+
+/**
+ * Convert a Playwright `storageState()` export into the `seedStorage` a lease takes.
+ *
+ * The export is `{ cookies: [...], origins: [{ origin, localStorage: [...] }] }`; the seed schema
+ * is `{ cookies, local }`, where `local` is one flat record. A lease navigates one origin, so only
+ * the entry whose origin matches the verified url contributes `local`; every cookie is
+ * context-wide and is kept as written.
+ *
+ * Strict on purpose: a malformed file, or one that seeds nothing for this url, is refused before a
+ * browser opens. Silently seeding less than the caller asked would grade a page that is not signed
+ * in and report the auth check as a real failure.
+ */
+export function seedStorageFromStorageState(raw: unknown, targetUrl: string): SeedStorage {
+  if (!isRecord(raw)) {
+    throw new Error('the file is not a Playwright storageState() object');
+  }
+  let targetOrigin: string;
+  try {
+    targetOrigin = new URL(targetUrl).origin;
+  } catch {
+    throw new Error(`the verified url ${JSON.stringify(targetUrl)} is not a valid url`);
+  }
+
+  const rawCookies = raw['cookies'];
+  if (rawCookies !== undefined && !Array.isArray(rawCookies)) {
+    throw new Error('cookies is not an array');
+  }
+  const cookies = (rawCookies ?? []).map(cookieFrom);
+
+  let local: Record<string, string> | undefined;
+  const rawOrigins = raw['origins'];
+  if (rawOrigins !== undefined && !Array.isArray(rawOrigins)) {
+    throw new Error('origins is not an array');
+  }
+  for (const [index, entry] of (rawOrigins ?? []).entries()) {
+    if (!isRecord(entry) || 'string' !== typeof entry['origin']) {
+      throw new Error(`origins[${String(index)}] needs a string origin`);
+    }
+    let entryOrigin: string;
+    try {
+      entryOrigin = new URL(entry['origin']).origin;
+    } catch {
+      throw new Error(`origins[${String(index)}].origin is not a valid url`);
+    }
+    if (entryOrigin !== targetOrigin) {
+      continue;
+    }
+    const entries = localStorageFor(entry['localStorage'], index);
+    local = { ...(local ?? {}), ...entries };
+  }
+
+  if (0 === cookies.length && local === undefined) {
+    throw new Error(
+      `the storage state has no cookies and no localStorage for ${targetOrigin}, so it would seed nothing`,
+    );
+  }
+  return {
+    ...(cookies.length > 0 ? { cookies } : {}),
+    ...(local === undefined ? {} : { local }),
+  };
+}
+
+/** Read and convert the `--storage-state` file, or say why it cannot be used. */
+function readSeedStorage(path: string, targetUrl: string): SeedStorage {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    throw new Error(`cannot read ${path}`);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text) as unknown;
+  } catch {
+    throw new Error(`${path} is not valid JSON`);
+  }
+  return seedStorageFromStorageState(raw, targetUrl);
 }
 
 /** How long `--expect` waits without a `--timeout`: the wait form's own default. */
@@ -294,6 +463,35 @@ const PROVED = 'yes';
  * this whole product exists to prevent.
  */
 export async function runAdhocVerdict(options: AdhocVerdictOptions): Promise<AdhocVerdict> {
+  let seedStorage: SeedStorage | undefined;
+  if (options.storageState !== undefined) {
+    if (options.url === undefined || 0 === options.url.length) {
+      return {
+        code: 1,
+        lines: ['verified: unknown', '--storage-state needs the url to open and seed'],
+      };
+    }
+    try {
+      seedStorage = readSeedStorage(options.storageState, options.url);
+    } catch (error) {
+      return {
+        code: 1,
+        lines: [
+          'verified: unknown',
+          `--storage-state: ${error instanceof Error ? error.message : String(error)}`,
+        ],
+      };
+    }
+    if (options.sessionId !== undefined || options.sessions === undefined) {
+      return {
+        code: 1,
+        lines: [
+          'verified: unknown',
+          'a seeded verdict must lease its own tab, so it cannot pin a session or run without the daemon tab list',
+        ],
+      };
+    }
+  }
   const connect = options.connect ?? connectOverSse;
   let caller: ToolCaller;
   try {
@@ -325,7 +523,7 @@ export async function runAdhocVerdict(options: AdhocVerdictOptions): Promise<Adh
       alreadyAt = await pinnedTabIsAt(options.sessions, options.sessionId, url);
     }
     if (url !== undefined && options.sessionId === undefined && options.sessions !== undefined) {
-      const opened = await leaseIfNoTab(caller, url, options.sessions, options.root);
+      const opened = await leaseIfNoTab(caller, url, options.sessions, options.root, seedStorage);
       if ('failed' in opened) {
         return { code: 1, lines: ['verified: unknown', ...opened.failed] };
       }

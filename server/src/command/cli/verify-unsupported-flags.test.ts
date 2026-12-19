@@ -12,13 +12,13 @@
  * no `--expect` at all. That is the documented recovery for a client whose `reticle_*` tools never
  * loaded, so it fails for exactly the people with no other way to a verdict.
  *
- * `--storage-state` was parsed and accepted next to `--expect`, and the one-shot verdict path has
- * nowhere to put one: it grades the predicate against the tab the running daemon already owns. A
- * restricted-user absence assertion was therefore evaluated against a logged-in admin tab and
- * PASSED. That one is a false green, not a missing answer.
+ * `--storage-state` was once accepted next to `--expect` and silently dropped, so a restricted-user
+ * absence assertion was evaluated against a logged-in admin tab and PASSED. The pair was then
+ * refused; it is now honoured by leasing a NEW tab seeded from the file (#1714), which is why the
+ * cases here pin that the pair parses and that a contradictory session pin is refused.
  *
- * Both are argument-level decisions, so both are settled before anything binds a port or launches a
- * browser — which is why every case here runs with neither.
+ * Every case here is an argument-level decision, so it runs before anything binds a port or
+ * launches a browser.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -133,7 +133,16 @@ describe('what verify does without --expect', () => {
 });
 
 describe('--storage-state alongside --expect', () => {
-  it('is refused by the parser, in either argument order', () => {
+  const expected = {
+    kind: 'verify',
+    url: URL_,
+    headless: true,
+    port: PORT,
+    expect: { kind: 'text', contains: 'Admin' },
+    storageState: 'restricted.json',
+  };
+
+  it('is accepted by the parser, in either argument order', () => {
     const flagsFirst = parseCliArgs(
       ['verify', URL_, '--expect', PREDICATE, '--storage-state', 'restricted.json'],
       PORT,
@@ -142,30 +151,33 @@ describe('--storage-state alongside --expect', () => {
       ['verify', URL_, '--storage-state', 'restricted.json', '--expect', PREDICATE],
       PORT,
     );
-    expect(flagsFirst.kind).toBe('error');
-    // Both orders are reported from the field, and an answer that depends on the order they were
-    // typed in is a second bug wearing the first one's clothes.
-    expect(stateFirst).toEqual(flagsFirst);
+    // An answer that depends on the order they were typed in is a second bug wearing the first
+    // one's clothes.
+    expect(flagsFirst).toEqual(expected);
+    expect(stateFirst).toEqual(expected);
   });
 
-  it('names both flags and what each one would have done', () => {
-    const parsed = parseCliArgs(
-      ['verify', URL_, '--expect', PREDICATE, '--storage-state', 'restricted.json'],
-      PORT,
-    );
-    const message = 'error' === parsed.kind ? parsed.message : '';
-    expect(message).toContain('--expect');
-    expect(message).toContain('--storage-state');
-  });
+  // The seeded path itself — lease, seed, pin, release — is covered in adhoc-verdict.test.ts.
 
-  it('is refused before anything can bind a port or launch a browser', () => {
-    // The parser is the only thing that has run at this point, so the refusal is structural: there
-    // is no `verify` command to dispatch, and the false green needs a browser to happen in.
+  it('refuses a session pin, which would contradict the fresh tab the seed needs', () => {
     const parsed = parseCliArgs(
-      ['verify', URL_, '--expect', PREDICATE, '--storage-state', 'restricted.json'],
+      [
+        'verify',
+        URL_,
+        '--expect',
+        PREDICATE,
+        '--storage-state',
+        'restricted.json',
+        '--session-id',
+        'tab-2',
+      ],
       PORT,
     );
-    expect(parsed.kind).not.toBe('verify');
+    expect(parsed.kind).toBe('error');
+    if ('error' === parsed.kind) {
+      expect(parsed.message).toContain('--storage-state');
+      expect(parsed.message).toContain('--session-id');
+    }
   });
 });
 

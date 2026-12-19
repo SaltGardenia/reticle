@@ -12,6 +12,9 @@
  * agent held a live, correctly-wired app and no path to a verdict short of a human restarting their
  * editor.
  */
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ASSERT_MAX_WAIT_MS,
@@ -19,6 +22,7 @@ import {
   assertTimedOutLines,
   exploreToEnd,
   runAdhocVerdict,
+  seedStorageFromStorageState,
   type ToolCaller,
 } from './adhoc-verdict.js';
 import { MAX_BLOCKING_WAIT_MS } from '@/surface/tools/args/numeric-bounds.js';
@@ -715,5 +719,157 @@ describe('a final assert that outlives its deadline', () => {
         }),
     });
     expect(result.lines.join('\n')).toMatch(/socket hang up/);
+  });
+});
+
+function stateFile(value: unknown): string {
+  const dir = mkdtempSync(join(tmpdir(), 'reticle-storage-state-'));
+  const file = join(dir, 'state.json');
+  writeFileSync(file, JSON.stringify(value));
+  return file;
+}
+
+/**
+ * #1714. A signed-in one-shot check could not run while the MCP daemon owned the port:
+ * `--expect` graded the tab the daemon already owned, so the pair was refused rather than grading
+ * whoever happened to be signed in there. The daemon now leases a NEW tab seeded from the file.
+ */
+describe('a seeded one-shot verdict', () => {
+  const actionOf = (args: Record<string, unknown>): string | undefined =>
+    (args['args'] as { action?: string } | undefined)?.action;
+
+  const seededCaller = () => {
+    const calls: { name: string; args: Record<string, unknown> }[] = [];
+    const tool: ToolCaller = {
+      call: (name, args) => {
+        calls.push({ name, args });
+        if (ReticleTool.RUN === name && 'acquire' === actionOf(args)) {
+          return Promise.resolve({ structuredContent: { sessionId: 'lease-9' } });
+        }
+        return Promise.resolve({ structuredContent: { verified: 'yes' } });
+      },
+      close: () => Promise.resolve(),
+    };
+    return { calls, tool };
+  };
+
+  const storageState = () => ({
+    cookies: [
+      {
+        name: 'sid',
+        value: 's3cret',
+        domain: 'localhost',
+        path: '/',
+        httpOnly: true,
+        secure: false,
+        sameSite: 'Lax',
+        expires: -1,
+      },
+    ],
+    origins: [
+      { origin: 'http://localhost:5190', localStorage: [{ name: 'token', value: 't' }] },
+      { origin: 'http://other.test', localStorage: [{ name: 'ignored', value: 'x' }] },
+    ],
+  });
+
+  it('maps cookies and the target origin’s localStorage, and nothing from another origin', () => {
+    expect(seedStorageFromStorageState(storageState(), 'http://localhost:5190/admin')).toEqual({
+      cookies: [
+        {
+          name: 'sid',
+          value: 's3cret',
+          domain: 'localhost',
+          path: '/',
+          httpOnly: true,
+          secure: false,
+          sameSite: 'Lax',
+        },
+      ],
+      local: { token: 't' },
+    });
+  });
+
+  it('leases a fresh tab even when a tab already shows the url, and pins the assert to it', async () => {
+    const c = seededCaller();
+    const result = await runAdhocVerdict({
+      port: 4400,
+      url: 'http://localhost:5190/admin',
+      predicate: { kind: 'text', contains: 'Signed in' },
+      storageState: stateFile(storageState()),
+      connect: () => Promise.resolve(c.tool),
+      // A tab already on the url: reusing it would grade whoever is signed in there.
+      sessions: () => Promise.resolve([{ url: 'http://localhost:5190/admin' }]),
+    });
+
+    expect(result.code).toBe(0);
+    expect(c.calls.map((x) => [x.name, actionOf(x.args)])).toEqual([
+      [ReticleTool.RUN, 'acquire'],
+      [ReticleTool.ASSERT, undefined],
+      [ReticleTool.RUN, 'release'],
+    ]);
+    const acquire = (c.calls[0]?.args['args'] ?? {}) as Record<string, unknown>;
+    expect(acquire['seedStorage']).toEqual({
+      cookies: [
+        {
+          name: 'sid',
+          value: 's3cret',
+          domain: 'localhost',
+          path: '/',
+          httpOnly: true,
+          secure: false,
+          sameSite: 'Lax',
+        },
+      ],
+      local: { token: 't' },
+    });
+    expect(c.calls[1]?.args['sessionId']).toBe('lease-9');
+  });
+
+  it('names an unreadable file and opens no connection', async () => {
+    const connect = vi.fn();
+    const result = await runAdhocVerdict({
+      port: 4400,
+      url: 'http://localhost:5190/',
+      predicate: { kind: 'text', contains: 'x' },
+      storageState: join(tmpdir(), 'reticle-state-that-does-not-exist.json'),
+      connect,
+    });
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toMatch(/cannot read/);
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it('names invalid JSON and opens no connection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'reticle-storage-state-'));
+    const file = join(dir, 'state.json');
+    writeFileSync(file, '{not json');
+    const connect = vi.fn();
+    const result = await runAdhocVerdict({
+      port: 4400,
+      url: 'http://localhost:5190/',
+      predicate: { kind: 'text', contains: 'x' },
+      storageState: file,
+      connect,
+    });
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toMatch(/not valid JSON/);
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it('refuses a state that seeds nothing for the verified origin', async () => {
+    const connect = vi.fn();
+    const result = await runAdhocVerdict({
+      port: 4400,
+      url: 'http://localhost:5190/',
+      predicate: { kind: 'text', contains: 'x' },
+      storageState: stateFile({
+        cookies: [],
+        origins: [{ origin: 'http://other.test', localStorage: [{ name: 'x', value: 'y' }] }],
+      }),
+      connect,
+    });
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toMatch(/seed nothing/);
+    expect(connect).not.toHaveBeenCalled();
   });
 });

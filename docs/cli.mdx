@@ -223,8 +223,9 @@ A bare `reticle` with no arguments is not help. In a project that `init` wired, 
 <Note>
   `reticle verify` works whether or not a daemon is running. With none, it starts its own browser on
   the bridge port. With one, it replays the saved flows (or answers `--expect`) through that daemon.
-  Only `--headed` and `--storage-state` need their own browser, so with a daemon running those two
-  refuse and say so. Do not stop the daemon to get around it: that cuts your agent's MCP link. Point
+  Only `--headed` and `--storage-state` on its own need their own browser, so with a daemon running
+  those two refuse and say so. `--expect` with `--storage-state` leases a new seeded tab from the
+  daemon instead. Do not stop the daemon to get around it: that cuts your agent's MCP link. Point
   `verify` at a free port with `--port N` instead.
 </Note>
 
@@ -241,10 +242,10 @@ npx @reticlehq/server verify http://localhost:5173 --timeout 60000
 Options:
 
 - `--headed`, `--timeout N`, `--port N`.
-- `--storage-state <file>`: verify flows behind a login without scripting the login every time.
+- `--storage-state <file>`: verify flows behind a login without scripting the login every time. With `--expect`, the daemon leases a new tab seeded from the file and grades the predicate there.
 - `--session-id <id>`: use a tab that is already connected.
 - `--select <label>`: verify only flows carrying this label. Repeatable.
-- `--expect '<json predicate>'` or `--expect-file <path>`: one verdict, no saved flows needed. Asks the running daemon; with none, it refuses. Waits up to `--timeout` ms (default `4000`) for the predicate to come true. Exits `0` only on `verified: "yes"`.
+- `--expect '<json predicate>'` or `--expect-file <path>`: one verdict, no saved flows needed. Asks the running daemon; with none, it refuses. Waits up to `--timeout` ms (default `4000`) for the predicate to come true. Exits `0` only on `verified: "yes"`. Add `--storage-state <file>` to lease a seeded tab and grade behind a login.
 - `--explore` with `--persona "<who does what>"`: no saved flows yet? The Harness drives the app and records them. Needs a linked project (`reticle connect`).
 - `--results-json <file>`: also write one verdict per journey as JSON, for CI.
 - `--confirm-dangerous`: let this run press what the replay guard holds as destructive.

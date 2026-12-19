@@ -718,7 +718,7 @@ export type VerifyPlan =
  * All four routes this command has, in one pure function.
  *
  * They used to be a pair of nested `if`s that consulted `--expect` only after the port had already
- * answered as a daemon, which is how one of the four went missing: a predicate on any other port
+ * answered as a daemon, which is how one of them went missing: a predicate on any other port
  * state fell through to a path that cannot see it. Stating the cases together is what makes an
  * unhandled one visible, and it lets every one of them be driven with no port, no daemon and no
  * browser — which is where an argument-level decision belongs.
@@ -903,7 +903,7 @@ export function handleVerify(
       // hold a live, correctly-wired app and have no way to reach a verdict at all.
       //
       // With `--expect` there is a way, and it does not need the port: ask the daemon that already
-      // owns it. See runAdhocVerdict.
+      // owns it. `--storage-state` makes that a NEW seeded tab, not the one someone is signed in on.
       case VerifyRoute.ADHOC: {
         const verdict = await runAdhocVerdict({
           port,
@@ -911,6 +911,7 @@ export function handleVerify(
           predicate: expectation,
           // How long the expectation may take to come true (#1533).
           ...(parsed.timeoutMs === undefined ? {} : { timeoutMs: parsed.timeoutMs }),
+          ...(parsed.storageState === undefined ? {} : { storageState: parsed.storageState }),
           // Read fresh, not from `presence`: that probe asks whether a daemon is on the port, and
           // this asks whether a TAB is — the difference between asserting and opening the url first.
           sessions: async () => summarizeStatus(await fetchStatus(port)).sessions,
